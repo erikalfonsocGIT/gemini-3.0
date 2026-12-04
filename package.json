@@ -1,13 +1,17 @@
-
 {
-  "name": "proxy-gemini-cuba-final",
-  "version": "1.0.0",
+  "name": "gemini-38-direct-proxy",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Fixed-model transparent proxy for Gemini 3.8 Flash",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
+  "engines": {
+    "node": ">=20"
+  },
   "dependencies": {
-    "express": "^4.19.2",
+    "express": "^4.21.2",
     "http-proxy-middleware": "^3.0.0"
   }
 }
