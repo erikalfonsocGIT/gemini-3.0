@@ -1,3 +1,4 @@
+'use strict';
 
 const express = require('express');
 const { createProxyMiddleware } = require('http-proxy-middleware');
@@ -6,92 +7,146 @@ const https = require('https');
 
 const app = express();
 
-// Keep-Alive para reutilizar conexiones.
+const PORT = process.env.PORT || 3000;
+const GOOGLE_TARGET = 'https://generativelanguage.googleapis.com';
+const FIXED_MODEL = 'gemini-3.8-flash';
+
+// Keep connections alive. The proxy does not parse or rebuild request bodies.
 const httpAgent = new http.Agent({
-    keepAlive: true,
-    keepAliveMsecs: 10000
+  keepAlive: true,
+  keepAliveMsecs: 10000,
+  maxSockets: 20
 });
 
 const httpsAgent = new https.Agent({
-    keepAlive: true,
-    keepAliveMsecs: 10000
+  keepAlive: true,
+  keepAliveMsecs: 10000,
+  maxSockets: 20
 });
 
-// Comprobación del servidor.
-app.get('/', (req, res) => {
-    res.status(200).send(
-        'Servidor Adaptador Gemini activo y funcionando en Render'
-    );
+app.disable('x-powered-by');
+
+app.get('/', (_req, res) => {
+  res.status(200).type('text/plain').send(
+    `Gemini direct proxy ready. Fixed model: ${FIXED_MODEL}`
+  );
 });
 
-// Proxy transparente hacia Google Gemini.
-app.use('/', createProxyMiddleware({
-    target: 'https://generativelanguage.googleapis.com',
+app.get('/health', (_req, res) => {
+  res.status(200).json({
+    status: 'ok',
+    fixed_model: FIXED_MODEL,
+    mode: 'direct-google-gemini-native',
+    retries: 0
+  });
+});
 
-    changeOrigin: true,
-    secure: true,
+// Accept only the two generation operations for the one fixed model.
+// No /models listing, model discovery, model metadata lookup, or fallback.
+app.use((req, res, next) => {
+  const match = req.path.match(
+    /^\/v1beta\/models\/([^/:]+):(generateContent|streamGenerateContent)$/
+  );
 
-    agent: httpsAgent,
+  if (req.method !== 'POST' || !match) {
+    return res.status(404).json({
+      error: {
+        message: 'Endpoint not enabled. This proxy accepts only direct generation requests.',
+        fixed_model: FIXED_MODEL
+      }
+    });
+  }
 
-    proxyTimeout: 120000,
-    timeout: 120000,
+  console.log(`[IN] ${new Date().toISOString()} ${req.method} ${req.path}`);
 
-    // Conserva las rutas originales de Chatbox.
-    pathRewrite: (path) => path,
+  const requestedModel = decodeURIComponent(match[1]);
 
-    on: {
-        proxyReq: (proxyReq, req, res) => {
+  if (requestedModel !== FIXED_MODEL) {
+    return res.status(404).json({
+      error: {
+        message: 'This proxy is pinned to one model.',
+        allowed_model: FIXED_MODEL
+      }
+    });
+  }
 
-            // Primera posibilidad: Chatbox envía x-goog-api-key.
-            let apiKey = req.headers['x-goog-api-key'];
+  // Rebuild the path explicitly with the fixed model. Keep the query string
+  // (for example alt=sse used by streaming).
+  req.url = req.url.replace(
+    /^\/v1beta\/models\/[^/:]+:/,
+    `/v1beta/models/${FIXED_MODEL}:`
+  );
 
-            // Segunda posibilidad: Chatbox envía Authorization Bearer.
-            if (!apiKey && req.headers.authorization) {
-                apiKey = req.headers.authorization
-                    .replace(/^Bearer\s+/i, '')
-                    .trim();
-            }
+  // Gemini API keys may arrive from Chatbox as x-goog-api-key or Bearer.
+  const googleKey = req.headers['x-goog-api-key'] ||
+    (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
 
-            // Google recibe la clave mediante su cabecera nativa.
-            if (apiKey) {
-                proxyReq.setHeader('x-goog-api-key', apiKey);
-            }
+  if (!googleKey) {
+    return res.status(401).json({
+      error: {
+        message: 'Missing Gemini API key. Set your Google AI Studio key in Chatbox.'
+      }
+    });
+  }
 
-            // Evita transmitir la cabecera de autenticación alternativa.
-            proxyReq.removeHeader('authorization');
-        },
+  req.geminiApiKey = googleKey;
+  next();
+});
 
-        error: (err, req, res) => {
-            console.error(
-                'Error de red/timeout en el Proxy:',
-                err.message
-            );
+const geminiProxy = createProxyMiddleware({
+  target: GOOGLE_TARGET,
+  changeOrigin: true,
+  secure: true,
+  agent: httpsAgent,
+  proxyTimeout: 600000,
+  timeout: 600000,
+  pathRewrite: (path) => path,
+  on: {
+    proxyReq: (proxyReq, req) => {
+      // Send the key to Google using its documented API-key header.
+      proxyReq.setHeader('x-goog-api-key', req.geminiApiKey);
+      proxyReq.removeHeader('authorization');
+      proxyReq.removeHeader('x-api-key');
+    },
 
-            if (!res.headersSent) {
-                res.writeHead(502, {
-                    'Content-Type': 'application/json'
-                });
+    proxyRes: (proxyRes, req) => {
+      const status = proxyRes.statusCode;
+      if (status && status >= 400) {
+        console.error(
+          `[Google response] ${status} ${req.method} ${req.path}`
+        );
+      }
+    },
 
-                res.end(JSON.stringify({
-                    error: {
-                        message: 'Error de conexión con Google Gemini',
-                        type: 'proxy_error'
-                    }
-                }));
-            } else {
-                res.end();
-            }
-        }
+    error: (err, req, res) => {
+      console.error(
+        `[Proxy transport error] ${req.method} ${req.path}: ${err.message}`
+      );
+
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: {
+            message: 'Transport error while connecting to Google Gemini.',
+            type: 'proxy_transport_error'
+          }
+        });
+      } else {
+        res.end();
+      }
     }
-}));
-
-const PORT = process.env.PORT || 3000;
-
-const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Adaptador Gemini iniciado en puerto ${PORT}`);
+  }
 });
 
-// Timeouts del servidor Node.js.
-server.timeout = 180000;
+app.use('/', geminiProxy);
+
+const server = http.createServer(app);
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Gemini direct proxy listening on ${PORT}`);
+  console.log(`Pinned model: ${FIXED_MODEL}`);
+  console.log('Automatic retries: disabled');
+});
+
+server.timeout = 600000;
 server.keepAliveTimeout = 65000;
 server.headersTimeout = 66000;
