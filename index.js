@@ -41,6 +41,60 @@ app.get('/health', (_req, res) => {
   });
 });
 
+// Diagnóstico sin generación de contenido.
+// Solo consulta los metadatos de Gemini 3.8 Flash.
+app.get('/check-google-model', async (req, res) => {
+  const apiKey = process.env.GEMINI_API_KEY;
+
+  if (!apiKey) {
+    return res.status(500).json({
+      status: 'error',
+      message: 'Falta GEMINI_API_KEY en Render'
+    });
+  }
+
+  try {
+    const response = await fetch(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash',
+      {
+        method: 'GET',
+        headers: {
+          'x-goog-api-key': apiKey
+        },
+        signal: AbortSignal.timeout(20000)
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      return res.status(response.status).json({
+        status: 'google_error',
+        http_status: response.status,
+        google_response: data
+      });
+    }
+
+    return res.status(200).json({
+      status: 'success',
+      message: 'Google reconoce la clave y el modelo',
+      model: data.name,
+      displayName: data.displayName,
+      inputTokenLimit: data.inputTokenLimit,
+      outputTokenLimit: data.outputTokenLimit,
+      supportedGenerationMethods:
+        data.supportedGenerationMethods
+    });
+
+  } catch (error) {
+    return res.status(502).json({
+      status: 'connection_error',
+      message: error.message
+    });
+  }
+});
+
+
 // Accept only the two generation operations for the one fixed model.
 // No /models listing, model discovery, model metadata lookup, or fallback.
 app.use((req, res, next) => {
